@@ -1,0 +1,447 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Art Sorter</title>
+<style>
+  :root { color-scheme: light dark; --line: #8884; --accent: #2f6fd6; }
+  body { margin: 0; font: 14px/1.4 system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 1; background: Canvas; border-bottom: 1px solid var(--line);
+           padding: 10px 14px; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+  header .grow { flex: 1; }
+  button { font: inherit; padding: 6px 12px; cursor: pointer; }
+  #status { margin: 8px 14px 4px; }
+  #warn { margin: 8px 14px; padding: 8px 12px; border: 1px solid #c80; border-radius: 6px; }
+  progress { display: block; width: calc(100% - 28px); margin: 0 14px 6px; height: 6px; }
+  section { padding: 10px 14px 4px; border-bottom: 1px solid var(--line); }
+  section input { font: 600 15px system-ui, sans-serif; padding: 4px 6px; width: min(26em, 60vw); }
+  section .count { margin-left: 10px; opacity: .7; }
+  .shots { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  figure { margin: 0; padding: 3px; border: 2px solid transparent; border-radius: 4px; cursor: pointer; text-align: center; }
+  figure:hover { border-color: var(--line); }
+  figure.first { border-color: var(--accent); }
+  figure img { display: block; max-width: 170px; max-height: 170px; margin: 0 auto; }
+  figcaption { font-size: 11px; opacity: .75; }
+  dialog { border: 1px solid var(--line); border-radius: 8px; padding: 18px; max-width: 34em; }
+  dialog input { font: inherit; width: 100%; box-sizing: border-box; padding: 6px; margin: 8px 0 14px; }
+  dialog .row { display: flex; justify-content: flex-end; gap: 8px; }
+</style>
+</head>
+<body>
+<header>
+  <button id="openZip">Open zip…</button>
+  <button id="openDir">Open folder…</button>
+  <input type="file" id="zipInput" accept=".zip" hidden>
+  <label>Fewer pieces <input type="range" id="match" min="5" max="100" value="12"> More pieces</label>
+  <span class="grow"></span>
+  <button id="export">Export…</button>
+</header>
+<p id="warn" hidden></p>
+<p id="status">Open the zip (or folder) the photographer sent. Nothing is uploaded: the photos are read and sorted on this computer.</p>
+<progress id="prog" value="0" max="1"></progress>
+<main id="pieces"></main>
+
+<dialog id="dlg">
+  <form method="dialog">
+    <strong>Export</strong>
+    <p>Name of the new folder to create. Next you choose where it goes. Leave the name empty to put
+       the piece folders straight into the location you choose.</p>
+    <input id="newName" autocomplete="off">
+    <div class="row"><button value="cancel">Cancel</button><button value="ok" id="dlgOk">Choose location and export…</button></div>
+  </form>
+</dialog>
+
+<script src="vendor/zip.min.js"></script>
+<script async src="vendor/opencv.js"></script>
+<script>
+'use strict';
+// Regroups a photographer's delivery into  <export>/<art piece>/<JPEG|TIFF|...>/<original file>.
+// Everything runs in the browser; the source is only ever read. Self-check: open index.html?selftest
+
+const IMG = new Set(['.jpg', '.jpeg', '.tif', '.tiff', '.png', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.psd']);
+const PREVIEW = ['.jpg', '.jpeg', '.png'];              // browsers cannot decode TIFF, so those need a JPEG twin
+const EXT_DIR = { '.jpg': 'JPEG', '.jpeg': 'JPEG', '.tif': 'TIFF', '.tiff': 'TIFF' };
+const THUMB = 170;
+const COLOUR_THR = 0.45;  // colour distance that starts a new piece. On the 2026_11_10 shoot same-piece
+                          // shots scored <= 0.29 and new-piece shots >= 0.65; tuned on that one shoot only
+const MATCH = 12;         // calibration knob (the slider's default): shared drawn detail (AKAZE inliers)
+                          // needed to call two shots the same work. On the 2026_11_10 shoot 8..18 gives the right
+                          // grouping (different works never exceed 7), so the margin is thinner than it looks
+
+const $ = id => document.getElementById(id);
+const S = { shots: [], thumbs: [], feats: [], locs: [], pairs: new Map(), starts: new Set([0]),
+            names: new Map(), busy: false, srcName: '', close: null };
+const tick = () => new Promise(r => setTimeout(r));
+const baseName = p => p.split(/[\\/]/).pop();
+const safeName = (s, fallback) => s.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').replace(/^[ .]+|[ .]+$/g, '') || fallback;
+
+// ---------------------------------------------------------------- reading the delivery
+function group(refs) {      // a shot = all files sharing a stem, in shooting order
+  const shots = new Map();
+  for (const r of refs) {
+    const base = baseName(r.path), dot = base.lastIndexOf('.');
+    const stem = dot > 0 ? base.slice(0, dot) : base, ext = dot > 0 ? base.slice(dot).toLowerCase() : '';
+    if (!IMG.has(ext) || base.startsWith('.') || r.path.includes('__MACOSX')) continue;
+    // ponytail: same stem+ext in two source folders keeps only one; key on full path if that ever happens
+    if (!shots.has(stem)) shots.set(stem, {});
+    shots.get(stem)[ext] = r;
+  }
+  return [...shots].map(([stem, files]) => ({ stem, files }))
+    .sort((a, b) => a.stem.localeCompare(b.stem, undefined, { numeric: true, sensitivity: 'base' }));
+}
+
+async function scanZip(file) {
+  const reader = new zip.ZipReader(new zip.BlobReader(file));
+  S.close = () => reader.close();
+  return (await reader.getEntries()).filter(e => !e.directory).map(e => ({
+    path: e.filename, size: e.uncompressedSize,
+    blob: () => e.getData(new zip.BlobWriter()),
+    pipe: ws => e.getData(ws),
+  }));
+}
+
+async function scanDir(dir, prefix = '') {
+  const refs = [];
+  for await (const [name, h] of dir.entries()) {
+    if (h.kind === 'directory') refs.push(...await scanDir(h, prefix + name + '/'));
+    else {
+      const f = await h.getFile();
+      refs.push({ path: prefix + name, size: f.size, blob: () => h.getFile(),
+                  pipe: async ws => (await h.getFile()).stream().pipeTo(ws) });
+    }
+  }
+  return refs;
+}
+
+// ---------------------------------------------------------------- looking at a shot
+function canvasOf(src, w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  const g = c.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, 0, 0, c.width, c.height);
+  return c;
+}
+const fit = (w, h, max) => Math.min(1, max / Math.max(w, h));
+const pixels = c => c.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, c.width, c.height);
+const sat = (r, g, b) => { const mx = Math.max(r, g, b); return mx ? (mx - Math.min(r, g, b)) * 255 / mx : 0; };
+
+function feature(c) {       // colour histogram of the non-neutral pixels: the white wall / grey floor is ignored
+  const d = pixels(canvasOf(c, 96, 96)).data, hist = new Float64Array(128);
+  let n = 0;
+  for (let i = 0; i < d.length; i += 4) {
+    const r = d[i], g = d[i + 1], b = d[i + 2], mx = Math.max(r, g, b), mn = Math.min(r, g, b), s = sat(r, g, b);
+    if (s <= 40) continue;
+    let h = mx === r ? (g - b) / (mx - mn) : mx === g ? 2 + (b - r) / (mx - mn) : 4 + (r - g) / (mx - mn);
+    h = ((h * 60 + 360) % 360) * 255 / 360;
+    hist[Math.min(15, h >> 4) * 8 + Math.min(3, s >> 6) * 2 + (mx >> 7)]++;
+    n++;
+  }
+  return n ? hist.map(v => v / n) : hist;
+}
+
+function local(c) {
+  // AKAZE keypoints of the artwork itself: crop away the wall first so a wide shot and a close-up
+  // end up at a similar scale.
+  const { data, width: w, height: h } = pixels(c), cols = new Uint32Array(w), rows = new Uint32Array(h);
+  let n = 0;
+  for (let y = 0, i = 0; y < h; y++) for (let x = 0; x < w; x++, i += 4)
+    if (sat(data[i], data[i + 1], data[i + 2]) > 40) { cols[x]++; rows[y]++; n++; }
+  let x0 = 0, y0 = 0, x1 = w - 1, y1 = h - 1;
+  if (n > 500) {
+    const pct = (counts, q) => { let acc = 0, i = 0; while (i < counts.length - 1 && (acc += counts[i]) < q * n) i++; return i; };
+    [x0, x1, y0, y1] = [pct(cols, .01), pct(cols, .99), pct(rows, .01), pct(rows, .99)];
+  }
+  const cw = x1 - x0 + 1, ch = y1 - y0 + 1, k = fit(cw, ch, 800), small = document.createElement('canvas');
+  small.width = Math.max(1, Math.round(cw * k)); small.height = Math.max(1, Math.round(ch * k));
+  const g = small.getContext('2d', { willReadFrequently: true });
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(c, x0, y0, cw, ch, 0, 0, small.width, small.height);
+  const rgba = cv.matFromImageData(pixels(small)), gray = new cv.Mat(), none = new cv.Mat();
+  const kp = new cv.KeyPointVector(), des = new cv.Mat(), akaze = new cv.AKAZE();
+  try {
+    cv.cvtColor(rgba, gray, cv.COLOR_RGBA2GRAY);
+    akaze.detectAndCompute(gray, none, kp, des);
+    if (kp.size() < 8) { des.delete(); return null; }
+    const pts = new Float32Array(kp.size() * 2);
+    for (let i = 0; i < kp.size(); i++) { const p = kp.get(i).pt; pts[2 * i] = p.x; pts[2 * i + 1] = p.y; }
+    return { pts, des };
+  } finally { for (const m of [rgba, gray, none, kp, akaze]) m.delete(); }
+}
+
+function inliers(a, b) {    // how many keypoints of shot a land on shot b under one consistent perspective change
+  if (!a || !b) return 0;
+  const bf = new cv.BFMatcher(cv.NORM_HAMMING, false), mm = new cv.DMatchVectorVector(), src = [], dst = [];
+  bf.knnMatch(a.des, b.des, mm, 2);
+  for (let i = 0; i < mm.size(); i++) {
+    const v = mm.get(i);
+    if (v.size() >= 2) {
+      const p = v.get(0), q = v.get(1);
+      if (p.distance < 0.75 * q.distance) {
+        src.push(a.pts[2 * p.queryIdx], a.pts[2 * p.queryIdx + 1]);
+        dst.push(b.pts[2 * p.trainIdx], b.pts[2 * p.trainIdx + 1]);
+      }
+    }
+    v.delete();
+  }
+  mm.delete(); bf.delete();
+  if (src.length < 16) return 0;
+  const sm = cv.matFromArray(src.length / 2, 1, cv.CV_32FC2, src), dm = cv.matFromArray(dst.length / 2, 1, cv.CV_32FC2, dst);
+  const mask = new cv.Mat(), H = cv.findHomography(sm, dm, cv.RANSAC, 5.0, mask);
+  let n = 0;
+  for (const x of mask.data) n += x ? 1 : 0;
+  for (const m of [sm, dm, mask, H]) m.delete();
+  return n;
+}
+
+async function loadShot(files) {    // -> { url, feat, loc }
+  for (const ext of PREVIEW) {
+    if (!files[ext]) continue;
+    try {
+      const bmp = await createImageBitmap(await files[ext].blob());
+      const k = fit(bmp.width, bmp.height, 1600), mid = canvasOf(bmp, bmp.width * k, bmp.height * k);
+      bmp.close();
+      const t = fit(mid.width, mid.height, THUMB);
+      const feat = feature(canvasOf(mid, mid.width * t, mid.height * t));
+      const big = canvasOf(mid, mid.width * t * 2, mid.height * t * 2);      // 2x for sharp screens
+      const url = URL.createObjectURL(await new Promise(r => big.toBlob(r, 'image/jpeg', 0.85)));
+      return { url, feat, loc: local(mid) };
+    } catch (e) { console.warn('preview failed', files[ext].path, e); }
+  }
+  return { url: '', feat: new Float64Array(128), loc: null };
+}
+
+// ---------------------------------------------------------------- grouping
+const colourDist = (a, b) => { let d = 0; for (let i = 0; i < a.length; i++) d += Math.abs(a[i] - b[i]); return d / 2; };
+
+function colourRuns(feats, thr) {   // a shot joins the running piece if it looks like ANY shot already in it
+  const starts = [0];
+  for (let i = 1, start = 0; i < feats.length; i++) {
+    let min = Infinity;
+    for (let j = start; j < i; j++) min = Math.min(min, colourDist(feats[i], feats[j]));
+    if (min > thr) { starts.push(i); start = i; }
+  }
+  return starts;
+}
+
+function suggest(runs, n, pair, match, anchor = MATCH) {
+  // Indices where a new piece starts. Inside one colour run, shots that share drawn detail are one
+  // work, so look-alike works (same paper, same frame) come apart.
+  // Close-ups (no solid match to anything) are fixed at the calibrated `anchor`, not the slider
+  // value, and always ride with the previous shot. That keeps the slider one-directional: raising
+  // it can only split pieces, lowering it can only join them.
+  // ponytail: assumes each piece is shot in one contiguous run, and a work photographed in two
+  // states with nothing in common (a sliding panel) comes out as two; merge by hand.
+  const starts = new Set(runs);
+  runs.forEach((lo, r) => {
+    const hi = r + 1 < runs.length ? runs[r + 1] : n, root = new Map(), anchored = new Set([lo]);
+    const find = i => { while (root.get(i) !== i) i = root.get(i); return i; };
+    for (let i = lo; i < hi; i++) root.set(i, i);
+    for (let i = lo; i < hi; i++) for (let j = i + 1; j < hi; j++) if (pair(i, j) >= anchor) { anchored.add(i); anchored.add(j); }
+    for (let i = lo; i < hi; i++) for (let j = i + 1; j < hi; j++)
+      if (pair(i, j) >= match && anchored.has(i) && anchored.has(j)) root.set(find(j), find(i));
+    let prev;
+    for (let i = lo; i < hi; i++) {
+      const label = anchored.has(i) ? find(i) : prev;
+      if (i > lo && label !== prev) starts.add(i);
+      prev = label;
+    }
+  });
+  return starts;
+}
+
+function plan(shots, starts, names) {   // -> [{ ref, piece, dir, name }]; pieces given the same name share a folder
+  const bounds = [...starts].sort((a, b) => a - b), jobs = [];
+  bounds.forEach((s, n) => {
+    const piece = safeName(names.get(s) || '', `Piece ${String(n + 1).padStart(2, '0')}`);
+    for (const { files } of shots.slice(s, n + 1 < bounds.length ? bounds[n + 1] : shots.length))
+      for (const [ext, ref] of Object.entries(files))
+        jobs.push({ ref, piece, dir: EXT_DIR[ext] || ext.slice(1).toUpperCase(), name: baseName(ref.path) });
+  });
+  return jobs;
+}
+
+// ---------------------------------------------------------------- export
+async function exportTo(out, jobs, progress = () => {}) {  // never overwrites; -> { copied, skipped }
+  let copied = 0, skipped = 0, done = 0;
+  for (const j of jobs) {
+    const dir = await (await out.getDirectoryHandle(j.piece, { create: true })).getDirectoryHandle(j.dir, { create: true });
+    const old = await dir.getFileHandle(j.name).then(h => h.getFile(), () => null);
+    if (old && old.size > 0) { skipped++; done += j.ref.size; progress(done); continue; }   // 0 bytes = leftover of a failed copy
+    const ws = await (await dir.getFileHandle(j.name, { create: true })).createWritable();
+    try {
+      await j.ref.pipe(new WritableStream({
+        write: chunk => { done += chunk.byteLength; progress(done); return ws.write(chunk); },
+        close: () => ws.close(),        // the browser only commits the file here, so no truncated images
+        abort: reason => ws.abort(reason),
+      }));
+    } catch (e) {
+      await ws.abort().catch(() => {});
+      await dir.removeEntry(j.name).catch(() => {});
+      throw e;
+    }
+    copied++;
+  }
+  return { copied, skipped };
+}
+
+// ---------------------------------------------------------------- UI
+const setStatus = t => { $('status').textContent = t; };
+const pairKey = (i, j) => i * 100000 + j;
+
+function harvest() {        // keep whatever the user typed into the name boxes
+  for (const el of document.querySelectorAll('section input')) S.names.set(+el.dataset.start, el.value);
+}
+
+function draw() {
+  const bounds = [...S.starts].sort((a, b) => a - b), main = $('pieces');
+  main.replaceChildren();
+  bounds.forEach((s, n) => {
+    const end = n + 1 < bounds.length ? bounds[n + 1] : S.shots.length, sec = document.createElement('section');
+    const name = document.createElement('input'), count = document.createElement('span'), box = document.createElement('div');
+    name.value = S.names.get(s) || `Piece ${String(n + 1).padStart(2, '0')}`;
+    name.dataset.start = s;
+    name.setAttribute('aria-label', 'Piece name');
+    count.className = 'count'; count.textContent = `${end - s} shots`;
+    box.className = 'shots';
+    for (let i = s; i < end; i++) {
+      const fig = document.createElement('figure'), img = document.createElement('img'), cap = document.createElement('figcaption');
+      if (i === s) fig.className = 'first';
+      img.src = S.thumbs[i]; img.alt = S.shots[i].stem;
+      cap.textContent = S.shots[i].stem.slice(-14);
+      fig.title = i === s ? 'Click to merge this piece into the one above' : 'Click to start a new piece here';
+      fig.append(img, cap);
+      fig.onclick = () => toggle(i);
+      box.append(fig);
+    }
+    sec.append(name, count, box);
+    main.append(sec);
+  });
+  setStatus(`${S.shots.length} shots in ${bounds.length} pieces. Click a photo to start a new piece there; ` +
+            `click the first photo of a piece (outlined) to merge it into the one above.`);
+}
+
+function toggle(i) {
+  if (i === 0 || S.busy) return;
+  harvest();
+  S.names.delete(i);
+  S.starts.has(i) ? S.starts.delete(i) : S.starts.add(i);
+  draw();
+}
+
+function regroup() {
+  if (!S.shots.length || S.busy) return;
+  S.starts = suggest(colourRuns(S.feats, COLOUR_THR), S.shots.length, (i, j) => S.pairs.get(pairKey(i, j)) || 0, +$('match').value);
+  S.names = new Map();
+  draw();
+}
+
+async function cvReady() {
+  while (typeof cv === 'undefined') await new Promise(r => setTimeout(r, 50));
+  if (cv instanceof Promise) window.cv = await cv;
+  else if (!cv.Mat) await new Promise(r => { cv.onRuntimeInitialized = r; });
+}
+
+async function openSource(name, scan) {
+  if (S.busy) return;
+  S.busy = true;
+  try {
+    setStatus('Reading the file list…');
+    if (S.close) await S.close().catch(() => {});
+    S.close = null;
+    const shots = group(await scan());
+    if (!shots.length) return setStatus('No image files found there.');
+    await cvReady();
+    for (const u of S.thumbs) URL.revokeObjectURL(u);
+    for (const l of S.locs) if (l) l.des.delete();
+    Object.assign(S, { shots, thumbs: [], feats: [], locs: [], pairs: new Map(), starts: new Set([0]), names: new Map(), srcName: name });
+    $('pieces').replaceChildren();
+    for (const [n, shot] of shots.entries()) {
+      // ponytail: decoding and matching run on the page's own thread; move to a Worker if a big shoot feels frozen
+      const { url, feat, loc } = await loadShot(shot.files);
+      S.thumbs.push(url); S.feats.push(feat); S.locs.push(loc);
+      $('prog').value = (n + 1) / shots.length * 0.9;
+      setStatus(`Reading photos… ${n + 1}/${shots.length}`);
+      await tick();
+    }
+    setStatus('Comparing photos…');
+    const runs = colourRuns(S.feats, COLOUR_THR);
+    for (const [r, lo] of runs.entries()) {
+      const hi = r + 1 < runs.length ? runs[r + 1] : shots.length;
+      for (let i = lo; i < hi; i++) {
+        for (let j = i + 1; j < hi; j++) S.pairs.set(pairKey(i, j), inliers(S.locs[i], S.locs[j]));
+        await tick();
+      }
+    }
+    S.busy = false;
+    regroup();
+  } catch (e) {
+    console.error(e);
+    setStatus(`Could not read ${name}: ${e.message || e}`);
+  } finally { S.busy = false; $('prog').value = 0; }
+}
+
+async function doExport(pick) {
+  if (!S.shots.length || S.busy) return;
+  const newName = $('newName').value.trim();
+  let parent;
+  try { parent = await pick(); } catch { return; }    // picker cancelled
+  S.busy = true;
+  try {
+    harvest();
+    const out = newName ? await parent.getDirectoryHandle(safeName(newName, 'Export'), { create: true }) : parent;
+    const jobs = plan(S.shots, S.starts, S.names), total = jobs.reduce((t, j) => t + j.ref.size, 0) || 1;
+    const { copied, skipped } = await exportTo(out, jobs, done => {
+      $('prog').value = done / total;
+      setStatus(`Copying… ${Math.round(100 * done / total)}%  (keep this tab open)`);
+    });
+    setStatus(`Done: ${copied} files copied into "${out.name}"` + (skipped ? `, ${skipped} already there (left untouched).` : '.'));
+  } catch (e) {
+    console.error(e);
+    setStatus(`Export stopped: ${e.message || e}. Files already copied are complete; run Export again to continue.`);
+  } finally { S.busy = false; $('prog').value = 0; }
+}
+
+$('openZip').onclick = () => $('zipInput').click();
+$('zipInput').onchange = e => { const f = e.target.files[0]; if (f) openSource(f.name, () => scanZip(f)); e.target.value = ''; };
+$('openDir').onclick = async () => {
+  let dir;
+  try { dir = await showDirectoryPicker(); } catch { return; }
+  openSource(dir.name + ' sorted', () => scanDir(dir));
+};
+$('match').onchange = regroup;
+$('export').onclick = () => {
+  if (!S.shots.length || S.busy) return;
+  $('newName').value = S.srcName.replace(/\.zip$/i, '');
+  $('dlg').showModal();
+};
+$('dlg').onclose = () => { if ($('dlg').returnValue === 'ok') doExport(() => showDirectoryPicker({ mode: 'readwrite' })); };
+window.onbeforeunload = e => { if (S.busy) e.preventDefault(); };
+
+if (!window.showDirectoryPicker) {
+  $('openDir').hidden = true;
+  $('export').disabled = true;
+  $('warn').hidden = false;
+  $('warn').textContent = 'This browser cannot save folders to disk, so Export is switched off. Open this page in Chrome or Edge instead.';
+}
+
+// ---------------------------------------------------------------- self-check (index.html?selftest)
+if (location.search.includes('selftest')) {
+  const eq = (a, b, what) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`${what}: ${JSON.stringify(a)} != ${JSON.stringify(b)}`); };
+  const links = { '0,1': 90, '1,2': 80, '3,4': 70, '0,3': 12, '5,6': 40, '0,6': 35 };     // shot 2.. etc; shot 7 matches nothing
+  const pair = (i, j) => links[`${i},${j}`] || 0, run = m => [...suggest([0], 8, pair, m, 25)].sort((a, b) => a - b);
+  eq(run(25), [0, 3, 5], 'default grouping; lone close-up 7 rides along');
+  eq(run(8), [0], 'lower slider joins');
+  eq(run(60), [0, 3, 5, 6], 'higher slider splits, never joins');
+  eq(run(85).length >= run(60).length && run(60).length >= run(8).length, true, 'slider is one-directional');
+  const f = (path) => ({ path, size: 1 });
+  const shots = group([f('JPEG/X10.jpg'), f('TIFF/X10.tif'), f('JPEG/X9.jpg'), f('TIFF/X9.tif'), f('JPEG/X11 1.jpg'), f('__MACOSX/JPEG/._X9.jpg'), f('notes.txt')]);
+  eq(shots.map(s => s.stem), ['X9', 'X10', 'X11 1'], 'shooting order');
+  eq(plan(shots, new Set([0, 2]), new Map([[2, 'Liquor: "store"?']])).map(j => `${j.piece}/${j.dir}/${j.name}`),
+     ['Piece 01/JPEG/X9.jpg', 'Piece 01/TIFF/X9.tif', 'Piece 01/JPEG/X10.jpg', 'Piece 01/TIFF/X10.tif', 'Liquor_ _store__/JPEG/X11 1.jpg'], 'plan');
+  setStatus('selftest ok');
+}
+</script>
+</body>
+</html>
