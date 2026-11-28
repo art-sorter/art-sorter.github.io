@@ -1,6 +1,6 @@
 # Art Sorter
 
-Regroups a photographer's delivery of artwork photos (a zip or folder holding JPEG and TIFF
+Regroups a photographer's delivery of artwork photos (a zip holding JPEG and TIFF
 versions of each shot) into one folder per art piece in the following format:
 
 ```

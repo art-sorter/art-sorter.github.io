@@ -31,14 +31,13 @@
 <body>
 <header>
   <button id="openZip">Open zip…</button>
-  <button id="openDir">Open folder…</button>
   <input type="file" id="zipInput" accept=".zip" hidden>
   <label>Fewer pieces <input type="range" id="match" min="5" max="100" value="12"> More pieces</label>
   <span class="grow"></span>
   <button id="export">Export…</button>
 </header>
 <p id="warn" hidden></p>
-<p id="status">Open the zip (or folder) the photographer sent.</p>
+<p id="status">Open the zip the photographer sent.</p>
 <progress id="prog" value="0" max="1"></progress>
 <main id="pieces"></main>
 
@@ -59,7 +58,7 @@
 // Regroups a photographer's delivery into  <export>/<art piece>/<JPEG|TIFF|...>/<original file>.
 // Everything runs in the browser; the source is only ever read. Self-check: open index.html?selftest
 
-const IMG = new Set(['.jpg', '.jpeg', '.tif', '.tiff', '.png', '.dng', '.cr2', '.cr3', '.nef', '.arw', '.psd']);
+const IMG = new Set(['.jpg', '.jpeg', '.tif', '.tiff', '.png']);
 const PREVIEW = ['.jpg', '.jpeg', '.png'];              // browsers cannot decode TIFF, so those need a JPEG twin
 const EXT_DIR = { '.jpg': 'JPEG', '.jpeg': 'JPEG', '.tif': 'TIFF', '.tiff': 'TIFF' };
 const THUMB = 170;
@@ -101,26 +100,13 @@ async function scanZip(file) {
   }));
 }
 
-async function scanDir(dir, prefix = '') {
-  const refs = [];
-  for await (const [name, h] of dir.entries()) {
-    if (h.kind === 'directory') refs.push(...await scanDir(h, prefix + name + '/'));
-    else {
-      const f = await h.getFile();
-      refs.push({ path: prefix + name, size: f.size, blob: () => h.getFile(),
-                  pipe: async ws => (await h.getFile()).stream().pipeTo(ws) });
-    }
-  }
-  return refs;
-}
-
 // ---------------------------------------------------------------- looking at a shot
-function canvasOf(src, w, h) {
+function canvasOf(src, w, h, sx = 0, sy = 0, sw = src.width, sh = src.height) {   // src (or a rectangle of it) scaled to w x h
   const c = document.createElement('canvas');
   c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
   const g = c.getContext('2d', { willReadFrequently: true });
   g.imageSmoothingQuality = 'high';
-  g.drawImage(src, 0, 0, c.width, c.height);
+  g.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
   return c;
 }
 const fit = (w, h, max) => Math.min(1, max / Math.max(w, h));
@@ -153,11 +139,7 @@ function local(c) {
     const pct = (counts, q) => { let acc = 0, i = 0; while (i < counts.length - 1 && (acc += counts[i]) < q * n) i++; return i; };
     [x0, x1, y0, y1] = [pct(cols, .01), pct(cols, .99), pct(rows, .01), pct(rows, .99)];
   }
-  const cw = x1 - x0 + 1, ch = y1 - y0 + 1, k = fit(cw, ch, 800), small = document.createElement('canvas');
-  small.width = Math.max(1, Math.round(cw * k)); small.height = Math.max(1, Math.round(ch * k));
-  const g = small.getContext('2d', { willReadFrequently: true });
-  g.imageSmoothingQuality = 'high';
-  g.drawImage(c, x0, y0, cw, ch, 0, 0, small.width, small.height);
+  const cw = x1 - x0 + 1, ch = y1 - y0 + 1, k = fit(cw, ch, 800), small = canvasOf(c, cw * k, ch * k, x0, y0, cw, ch);
   const rgba = cv.matFromImageData(pixels(small)), gray = new cv.Mat(), none = new cv.Mat();
   const kp = new cv.KeyPointVector(), des = new cv.Mat(), akaze = new cv.AKAZE();
   try {
@@ -339,8 +321,7 @@ function regroup() {
 
 async function cvReady() {
   while (typeof cv === 'undefined') await new Promise(r => setTimeout(r, 50));
-  if (cv instanceof Promise) window.cv = await cv;
-  else if (!cv.Mat) await new Promise(r => { cv.onRuntimeInitialized = r; });
+  if (!cv.Mat) await new Promise(r => { cv.onRuntimeInitialized = r; });    // the vendored 4.10 build signals this way
 }
 
 async function openSource(name, scan) {
@@ -405,11 +386,6 @@ async function doExport(pick) {
 
 $('openZip').onclick = () => $('zipInput').click();
 $('zipInput').onchange = e => { const f = e.target.files[0]; if (f) openSource(f.name, () => scanZip(f)); e.target.value = ''; };
-$('openDir').onclick = async () => {
-  let dir;
-  try { dir = await showDirectoryPicker(); } catch { return; }
-  openSource(dir.name + ' sorted', () => scanDir(dir));
-};
 $('match').onchange = regroup;
 $('export').onclick = () => {
   if (!S.shots.length || S.busy) return;
@@ -420,7 +396,6 @@ $('dlg').onclose = () => { if ($('dlg').returnValue === 'ok') doExport(() => sho
 window.onbeforeunload = e => { if (S.busy) e.preventDefault(); };
 
 if (!window.showDirectoryPicker) {
-  $('openDir').hidden = true;
   $('export').disabled = true;
   $('warn').hidden = false;
   $('warn').textContent = 'This browser cannot save folders to disk, so Export is switched off. Open this page in Chrome or Edge instead.';
